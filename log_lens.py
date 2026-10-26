@@ -31,18 +31,21 @@ import mmap
 import os
 import base64
 import json
+import html
+import xml.etree.ElementTree as ET
 from array import array
 from datetime import datetime
 
 from PySide6.QtCore import (
-    Qt, QAbstractTableModel, QModelIndex, QThread, Signal, QTimer, QRect, QRectF, QSize, QPointF, QPoint
+    Qt, QAbstractTableModel, QModelIndex, QThread, Signal, QTimer, QRect, QRectF, QSize, QPointF, QPoint,
+    QSettings, QEvent
 )
 from PySide6.QtGui import (
     QColor, QPainter, QFont, QFontMetricsF, QIcon, QPixmap, QKeySequence, QPen, QShortcut,
-    QTextLayout, QTextLine, QTextCharFormat, QTextOption
+    QTextLayout, QTextLine, QTextCharFormat, QTextOption, QGuiApplication
 )
 from PySide6.QtWidgets import (
-    QApplication, QMainWindow, QMenu, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
+    QAbstractItemView, QApplication, QMainWindow, QMenu, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QLineEdit, QPushButton, QCheckBox, QComboBox, QFileDialog, QTableView,
     QHeaderView, QStyledItemDelegate, QStyle, QStackedWidget, QFrame, QScrollArea,
     QDialog, QTextEdit
@@ -51,29 +54,65 @@ from PySide6.QtWidgets import (
 # ---------------------------------------------------------------------------
 # Theme (mirrors the original web UI's CSS variables)
 # ---------------------------------------------------------------------------
-VERSION = "2.5.0"
+VERSION = "3.0.0"
 
-BG = "#10151c"
-PANEL = "#161d27"
-PANEL_2 = "#1c2430"
-LINE = "#263140"
-TEXT = "#c9d4e0"
-TEXT_DIM = "#6c7b8f"
-ACCENT = "#ffb454"
-ACCENT_2 = "#4a90e2"     # keyword matches / method names — blue
-DANGER = "#e0616b"
 FONT_FAMILY = "Consolas, 'IBM Plex Mono', 'Courier New', monospace"
 
-LVL_ERROR = "#ff6b6b"
-LVL_WARN = "#f2d24b"
-LVL_INFO = "#5fd68a"
-LVL_DEBUG = "#8a97ab"
-JSON_COLOR = "#c9b458"   # dull/muted yellow for embedded JSON payloads
+# Two complete palettes. apply_theme() copies one of them into the module
+# globals below (BG, PANEL, ...), so every piece of painting/stylesheet code
+# that reads those names at draw time follows the active theme automatically.
+THEMES = {
+    "dark": dict(
+        BG="#10151c", PANEL="#161d27", PANEL_2="#1c2430", LINE="#263140",
+        TEXT="#c9d4e0", TEXT_DIM="#6c7b8f", TITLE="#eef2f7",
+        ACCENT="#ffb454", ACCENT_2="#4a90e2", DANGER="#e0616b",
+        ACCENT_TEXT="#1a1206", DISABLED="#4a5566",
+        LVL_ERROR="#ff6b6b", LVL_WARN="#f2d24b", LVL_INFO="#5fd68a", LVL_DEBUG="#8a97ab",
+        JSON_COLOR="#c9b458", XML_COLOR="#6fb3a8",
+        KW_MARK_BG=(74, 144, 226, 82), KW_MARK_TEXT="#eaf3ff",
+        ROW_DIVIDER=(38, 49, 64, 102), TEXT_SEL_BG=(74, 144, 226, 90),
+        ROW_SEL="rgba(79,193,201,60)", SB_HANDLE="#4a5a70", SB_HANDLE_HOVER="#6b819f",
+        CHIP_TEXT="#10151c",
+    ),
+    "light": dict(
+        BG="#f6f8fa", PANEL="#ffffff", PANEL_2="#eceff3", LINE="#d0d7de",
+        TEXT="#1f2933", TEXT_DIM="#66707d", TITLE="#111827",
+        ACCENT="#d97706", ACCENT_2="#1f6feb", DANGER="#cf222e",
+        ACCENT_TEXT="#ffffff", DISABLED="#a7b0bb",
+        LVL_ERROR="#d1242f", LVL_WARN="#9a6700", LVL_INFO="#1a7f37", LVL_DEBUG="#6e7781",
+        JSON_COLOR="#8a6d00", XML_COLOR="#1d7a70",
+        KW_MARK_BG=(31, 111, 235, 60), KW_MARK_TEXT="#0b2a5b",
+        ROW_DIVIDER=(208, 215, 222, 170), TEXT_SEL_BG=(31, 111, 235, 70),
+        ROW_SEL="rgba(31,111,235,45)", SB_HANDLE="#b3bcc7", SB_HANDLE_HOVER="#8b95a1",
+        CHIP_TEXT="#ffffff",
+    ),
+}
+CURRENT_THEME = "dark"
 
-KW_MARK_BG = QColor(74, 144, 226, 82)     # rgba(74,144,226,0.32)
-KW_MARK_TEXT = QColor("#eaf3ff")
-ROW_DIVIDER = QColor(38, 49, 64, 102)     # rgba(38,49,64,0.4) — matches td's border-bottom
-TEXT_SEL_BG = QColor(74, 144, 226, 90)    # translucent blue overlay for cursor-drag text selection
+# Filled in by apply_theme() — declared here so linters/readers see them.
+BG = PANEL = PANEL_2 = LINE = TEXT = TEXT_DIM = TITLE = ACCENT = ACCENT_2 = DANGER = ""
+ACCENT_TEXT = DISABLED = ROW_SEL = SB_HANDLE = SB_HANDLE_HOVER = CHIP_TEXT = ""
+LVL_ERROR = LVL_WARN = LVL_INFO = LVL_DEBUG = JSON_COLOR = XML_COLOR = ""
+KW_MARK_BG = KW_MARK_TEXT = ROW_DIVIDER = TEXT_SEL_BG = None
+
+
+def apply_theme(name):
+    """Switch the module-level palette to `name` ('dark' or 'light')."""
+    global CURRENT_THEME, KW_MARK_BG, KW_MARK_TEXT, ROW_DIVIDER, TEXT_SEL_BG
+    if name not in THEMES:
+        name = "dark"
+    CURRENT_THEME = name
+    g = globals()
+    for key, value in THEMES[name].items():
+        if key in ("KW_MARK_BG", "ROW_DIVIDER", "TEXT_SEL_BG"):
+            g[key] = QColor(*value)
+        elif key == "KW_MARK_TEXT":
+            g[key] = QColor(value)
+        else:
+            g[key] = value
+
+
+apply_theme("dark")
 
 SOURCE_COLORS = ['#4a90e2', '#5fd68a', '#f2b155', '#c792ea', '#ff8fa3', '#4fc1c9']
 
@@ -85,12 +124,23 @@ ROW_HEIGHT = 38
 LINE_HEIGHT_FACTOR = 1.6
 CHUNK_SIZE = 8 * 1024 * 1024  # 8 MB scan chunks
 
-STYLESHEET = f"""
-QMainWindow, QWidget {{
+
+def build_stylesheet():
+    return f"""
+QMainWindow, QDialog {{
     background: {BG};
+}}
+/* Plain widgets are transparent so they take the colour of whatever panel
+   they sit on (header = PANEL, window = BG) instead of painting BG patches
+   over the header — that was invisible in the dark theme but obvious in the
+   light one. */
+QWidget {{
     color: {TEXT};
     font-family: {FONT_FAMILY};
     font-size: 13px;
+}}
+QLabel, QCheckBox, QStackedWidget, QScrollArea, QAbstractScrollArea > QWidget > QWidget {{
+    background: transparent;
 }}
 #header {{
     background: {PANEL};
@@ -99,8 +149,12 @@ QMainWindow, QWidget {{
 #titleLabel {{
     font-size: 15px;
     font-weight: 600;
-    color: #eef2f7;
+    color: {TITLE};
 }}
+#versionLabel {{ color: {TEXT_DIM}; font-size: 10px; }}
+#dimLabel {{ color: {TEXT_DIM}; font-size: 10px; padding-left: 2px; }}
+#ghostLabel {{ color: transparent; font-size: 10px; padding-left: 2px; }}
+#legendName {{ color: {TEXT_DIM}; font-size: 10.5px; }}
 #dot {{
     background: {ACCENT};
     border-radius: 4px;
@@ -123,6 +177,7 @@ QComboBox QAbstractItemView {{
     color: {TEXT};
     border: 1px solid {LINE};
     selection-background-color: {ACCENT_2};
+    selection-color: #ffffff;
 }}
 QLineEdit:focus, QComboBox:focus {{
     border: 1px solid {ACCENT_2};
@@ -148,25 +203,51 @@ QPushButton {{
 }}
 QPushButton:hover {{
     border: 1px solid {ACCENT_2};
-    color: #ffffff;
 }}
 QPushButton:disabled {{
-    color: #4a5566;
+    color: {DISABLED};
     border: 1px solid {LINE};
 }}
 QPushButton#primary {{
     background: {ACCENT};
     border: 1px solid {ACCENT};
-    color: #1a1206;
+    color: {ACCENT_TEXT};
     font-weight: 600;
 }}
 QPushButton#primary:hover {{
     border: 1px solid {ACCENT};
 }}
+QPushButton#ghostBtn {{
+    border: none;
+    background: transparent;
+    color: {TEXT_DIM};
+    font-size: 13px;
+    padding: 0;
+}}
+QPushButton#ghostBtn:hover {{ color: {DANGER}; border: none; }}
 QCheckBox {{
     color: {TEXT_DIM};
     font-size: 11px;
+    spacing: 5px;
 }}
+QCheckBox::indicator {{
+    width: 13px; height: 13px;
+    border: 1px solid {TEXT_DIM};
+    border-radius: 3px;
+    background: {PANEL_2};
+}}
+QCheckBox::indicator:checked {{
+    background: {ACCENT_2};
+    border: 1px solid {ACCENT_2};
+}}
+QMenu {{
+    background: {PANEL_2};
+    color: {TEXT};
+    border: 1px solid {LINE};
+    padding: 4px;
+}}
+QMenu::item {{ padding: 5px 22px; }}
+QMenu::item:selected {{ background: {ACCENT_2}; color: #ffffff; }}
 #statusbar {{
     background: {PANEL_2};
     border-bottom: 1px solid {LINE};
@@ -179,8 +260,8 @@ QTableView {{
     color: {TEXT};
     border: none;
     gridline-color: {LINE};
-    selection-background-color: rgba(79,193,201,60);
-    selection-color: #ffffff;
+    selection-background-color: {ROW_SEL};
+    selection-color: {TEXT};
 }}
 QHeaderView::section {{
     background: {PANEL_2};
@@ -190,9 +271,56 @@ QHeaderView::section {{
     border-bottom: 1px solid {LINE};
     padding: 4px 8px;
 }}
+QTextEdit {{
+    background: {PANEL};
+    color: {TEXT};
+    border: 1px solid {LINE};
+    selection-background-color: {ACCENT_2};
+    selection-color: #ffffff;
+}}
+QDialog {{ background: {BG}; }}
+QToolTip {{
+    background: {PANEL_2};
+    color: {TEXT};
+    border: 1px solid {LINE};
+}}
+/* Always-visible, high-contrast scrollbars (the native Windows 11 thin
+   overlay bars nearly disappear against a dark table). */
+QScrollBar:vertical {{
+    background: {PANEL_2};
+    width: 16px;
+    margin: 0;
+    border-left: 1px solid {LINE};
+}}
+QScrollBar:horizontal {{
+    background: {PANEL_2};
+    height: 16px;
+    margin: 0;
+    border-top: 1px solid {LINE};
+}}
+QScrollBar::handle:vertical {{
+    background: {SB_HANDLE};
+    min-height: 36px;
+    border-radius: 5px;
+    margin: 2px 2px;
+}}
+QScrollBar::handle:horizontal {{
+    background: {SB_HANDLE};
+    min-width: 36px;
+    border-radius: 5px;
+    margin: 2px 2px;
+}}
+QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover {{
+    background: {SB_HANDLE_HOVER};
+}}
+QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; background: none; border: none; }}
+QScrollBar::add-page, QScrollBar::sub-page {{ background: none; }}
 #emptyBig {{ color: {TEXT}; font-size: 13px; }}
 #emptyDot {{ color: {TEXT_DIM}; font-size: 11.5px; }}
 """
+
+
+STYLESHEET = build_stylesheet()  # kept for backwards compatibility
 
 # ---------------------------------------------------------------------------
 # Timestamp extraction (mirrors the regexes in the original web version)
@@ -205,12 +333,30 @@ DASH_RE = re.compile(r'(\d{2}-\d{2}-\d{4}\s\d{2}:\d{2}:\d{2})')
 
 # Log-level word and method-name coloring (mirrors colorLevelWord / colorMethodName).
 LEVEL_PATTERNS = [
-    ('error', LVL_ERROR, re.compile(r'\b(ERROR|FATAL|CRITICAL)\b', re.IGNORECASE)),
-    ('warn', LVL_WARN, re.compile(r'\b(WARN|WARNING)\b', re.IGNORECASE)),
-    ('info', LVL_INFO, re.compile(r'\bINFO\b', re.IGNORECASE)),
-    ('debug', LVL_DEBUG, re.compile(r'\b(DEBUG|TRACE)\b', re.IGNORECASE)),
+    ('error', re.compile(r'\b(ERROR|FATAL|CRITICAL)\b', re.IGNORECASE)),
+    ('warn', re.compile(r'\b(WARN|WARNING)\b', re.IGNORECASE)),
+    ('info', re.compile(r'\bINFO\b', re.IGNORECASE)),
+    ('debug', re.compile(r'\b(DEBUG|TRACE)\b', re.IGNORECASE)),
 ]
 LEVEL_SCAN_WINDOW = 60  # only look for the level tag near the start of the line
+# Byte-level twins of LEVEL_PATTERNS for the filter worker (same order, same window).
+LEVEL_PATTERNS_BYTES = [(lvl, re.compile(p.pattern.encode('ascii'), re.IGNORECASE)) for lvl, p in LEVEL_PATTERNS]
+LEVEL_ORDER = ['error', 'warn', 'info', 'debug']
+
+
+def level_color(level):
+    """Current-theme colour for a level key ('error' | 'warn' | 'info' | 'debug')."""
+    return {'error': LVL_ERROR, 'warn': LVL_WARN, 'info': LVL_INFO, 'debug': LVL_DEBUG}[level]
+
+
+def level_of_bytes(raw):
+    """Log level of a raw line (first matching level in the first
+    LEVEL_SCAN_WINDOW bytes — identical to how the table colours it), or None."""
+    window = raw[:LEVEL_SCAN_WINDOW]
+    for lvl, pat in LEVEL_PATTERNS_BYTES:
+        if pat.search(window):
+            return lvl
+    return None
 METHOD_PATTERN = re.compile(r'(method\s*:\s*)(\[[^\]]+\])', re.IGNORECASE)
 
 
@@ -395,6 +541,143 @@ def find_json_spans(text):
                 continue
         i += 1
     return spans
+
+
+# ---------------------------------------------------------------------------
+# XML detection + formatting (mirrors the JSON helpers above)
+# ---------------------------------------------------------------------------
+_XML_TAG_RE = re.compile(
+    r'<(/?)([A-Za-z_][\w:.\-]*)'
+    r'((?:\s+[A-Za-z_][\w:.\-]*\s*=\s*(?:"[^"<]*"|\'[^\'<]*\'))*)'
+    r'\s*(/?)>'
+)
+_XML_PROLOG_RE = re.compile(r'<\?xml\b[^>]*\?>\s*')
+_XML_MAX_TOKENS = 4000
+
+
+def find_xml_spans(text):
+    """Finds embedded, well-nested XML elements in a log line (SOAP bodies,
+    request/response payloads, ...). A candidate must have matching open and
+    close tag names all the way down; a lone self-closing tag only counts if it
+    carries attributes. That keeps things like 'List<String>' or '<init>'
+    from lighting up as XML."""
+    if '<' not in text:
+        return []
+    tokens = list(_XML_TAG_RE.finditer(text))
+    if not tokens:
+        return []
+    spans = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        t = tokens[i]
+        closing, name, attrs, selfclose = t.group(1), t.group(2), t.group(3), t.group(4)
+        if closing:
+            i += 1
+            continue
+        if selfclose:
+            if attrs.strip():
+                spans.append((t.start(), t.end()))
+            i += 1
+            continue
+        stack = [name]
+        j = i + 1
+        end = None
+        limit = min(n, i + _XML_MAX_TOKENS)
+        while j < limit:
+            u = tokens[j]
+            if u.group(1):
+                if stack and stack[-1] == u.group(2):
+                    stack.pop()
+                    if not stack:
+                        end = u.end()
+                        break
+                else:
+                    break  # mismatched nesting -> not well-formed XML
+            elif not u.group(4):
+                stack.append(u.group(2))
+            j += 1
+        if end is None:
+            i += 1
+            continue
+        start = t.start()
+        m = None
+        for pm in _XML_PROLOG_RE.finditer(text, 0, start):
+            if pm.end() == start:
+                m = pm
+        if m is not None:
+            start = m.start()
+        spans.append((start, end))
+        # skip every token inside the accepted element
+        while i < n and tokens[i].start() < end:
+            i += 1
+    return spans
+
+
+def find_structured_spans(text):
+    """All embedded JSON and XML spans in a line as sorted, non-overlapping
+    (start, end, kind) tuples with kind 'json' | 'xml'. Where they overlap
+    (XML text inside a JSON string, say) the one that starts first wins."""
+    spans = [(s, e, 'json') for s, e in find_json_spans(text)]
+    spans += [(s, e, 'xml') for s, e in find_xml_spans(text)]
+    if len(spans) > 1:
+        spans.sort(key=lambda x: (x[0], -x[1]))
+        merged = []
+        last_end = -1
+        for sp in spans:
+            if sp[0] >= last_end:
+                merged.append(sp)
+                last_end = sp[1]
+        spans = merged
+    return spans
+
+
+_XML_SPLIT_RE = re.compile(r'(<!\[CDATA\[.*?\]\]>|<!--.*?-->|<[^>]*>)', re.DOTALL)
+
+
+def prettify_xml_text(raw):
+    """Indents an XML fragment, one tag per line, keeping short text-only
+    elements on a single line ('<a>text</a>'). Done with a tokenizer rather
+    than a DOM so namespace prefixes, entities, CDATA and comments come through
+    exactly as written. Returns (pretty_text, was_valid) — was_valid is whether
+    a strict XML parser accepted the original."""
+    try:
+        # Log lines almost never carry the xmlns declarations for the prefixes
+        # they use, which a strict parser rejects; neutralise prefixes first.
+        ET.fromstring(re.sub(r'(</?|\s)([A-Za-z_][\w.\-]*):(?=[A-Za-z_])', r'\1\2_', raw.lstrip()))
+        valid = True
+    except ET.ParseError:
+        valid = False
+
+    lines = []
+    depth = 0
+    pending_open = None  # index of a line that is an open tag still awaiting its content/close
+    for piece in _XML_SPLIT_RE.split(raw):
+        if piece is None or not piece.strip():
+            continue
+        piece = piece.strip()
+        if piece.startswith('<') and not piece.startswith('<![CDATA['):
+            if piece.startswith('</'):
+                depth = max(0, depth - 1)
+                if pending_open is not None and pending_open == len(lines) - 1:
+                    lines[-1] += piece
+                else:
+                    lines.append('  ' * depth + piece)
+                pending_open = None
+            elif piece.startswith(('<?', '<!')) or piece.endswith('/>'):
+                lines.append('  ' * depth + piece)
+                pending_open = None
+            else:
+                lines.append('  ' * depth + piece)
+                pending_open = len(lines) - 1
+                depth += 1
+        else:  # text / CDATA
+            if pending_open is not None and pending_open == len(lines) - 1:
+                lines[-1] += piece
+            else:
+                lines.append('  ' * depth + piece)
+                pending_open = None
+    return "\n".join(lines), valid
 
 
 def extract_timestamp(text: str):
@@ -646,7 +929,7 @@ class FilterWorker(QThread):
     failed = Signal(str)
 
     def __init__(self, files, order_file, order_line, total_rows,
-                 keyword_groups, case_sensitive, regex_mode, from_dt, to_dt, combine_mode):
+                 keyword_groups, case_sensitive, regex_mode, from_dt, to_dt, combine_mode, levels=None):
         super().__init__()
         self.files = files
         self.order_file = order_file  # None => single-file direct mode (row == line_no in files[0])
@@ -659,6 +942,7 @@ class FilterWorker(QThread):
         self.from_dt = from_dt
         self.to_dt = to_dt
         self.combine_or = (combine_mode == 'or')
+        self.levels = frozenset(levels or ())  # empty -> no level filtering
         self._cancelled = False
 
     def cancel(self):
@@ -714,7 +998,15 @@ class FilterWorker(QThread):
 
             file_mms = [(lf._mm, lf.offsets, lf.file_size) for lf in self.files]
 
-            def line_matches(raw, ts):
+            levels = self.levels
+            levels_active = bool(levels)
+            level_of = level_of_bytes
+
+            def line_matches(raw, ts, lvl=None):
+                # Level chips are always AND-ed with everything else: "ERROR
+                # lines that also match the search", not "ERROR lines OR matches".
+                if levels_active and lvl not in levels:
+                    return False
                 active = 0
                 passed = 0
                 for term_fns, sub_compiled, group_is_or in compiled_groups:
@@ -760,6 +1052,8 @@ class FilterWorker(QThread):
                 mm, offsets, fsize = file_mms[0]
                 total_f = len(offsets)
                 include_following = False
+                seen_anchor = False   # has any timestamped line been seen yet?
+                cur_level = None
                 for row in range(total):
                     if (row & 0xFFF) == 0 and self._cancelled:
                         return
@@ -767,16 +1061,30 @@ class FilterWorker(QThread):
                     end = offsets[row + 1] if row + 1 < total_f else fsize
                     raw = mm[start:end].rstrip(b'\r\n')
                     ts = extract_fast(raw)
+                    lvl = level_of(raw) if levels_active else None
                     if ts is not None:
-                        row_pass = line_matches(raw, ts)
+                        seen_anchor = True
+                        cur_level = lvl
+                        row_pass = line_matches(raw, ts, lvl)
                         if row_pass:
                             matches.append(row)
                         include_following = row_pass
-                    elif include_following:
-                        matches.append(row)
-                    elif line_matches(raw, ts):
-                        matches.append(row)
-                        include_following = True
+                    else:
+                        if levels_active:
+                            if lvl is None:
+                                lvl = cur_level if seen_anchor else None   # continuation inherits its anchor's level
+                            else:
+                                cur_level = lvl
+                        if include_following:
+                            matches.append(row)
+                        elif line_matches(raw, ts, lvl):
+                            matches.append(row)
+                            # Only start a "include what follows" run when
+                            # there are timestamped anchors to end it. In a
+                            # file with no timestamps at all every line is
+                            # judged on its own — otherwise one hit would
+                            # drag in the whole rest of the file.
+                            include_following = seen_anchor
                     if total and row % 100000 == 0:
                         percent = int(row * 100 / total)
                         if percent != last_percent:
@@ -784,6 +1092,8 @@ class FilterWorker(QThread):
                             self.progress.emit(percent)
             else:
                 include_following = False
+                seen_anchor = False
+                cur_level = None
                 for row in range(total):
                     if (row & 0xFFF) == 0 and self._cancelled:
                         return
@@ -795,16 +1105,25 @@ class FilterWorker(QThread):
                     end = offsets[line_no + 1] if line_no + 1 < total_f else fsize
                     raw = mm[start:end].rstrip(b'\r\n')
                     ts = extract_fast(raw)
+                    lvl = level_of(raw) if levels_active else None
                     if ts is not None:
-                        row_pass = line_matches(raw, ts)
+                        seen_anchor = True
+                        cur_level = lvl
+                        row_pass = line_matches(raw, ts, lvl)
                         if row_pass:
                             matches.append(row)
                         include_following = row_pass
-                    elif include_following:
-                        matches.append(row)
-                    elif line_matches(raw, ts):
-                        matches.append(row)
-                        include_following = True
+                    else:
+                        if levels_active:
+                            if lvl is None:
+                                lvl = cur_level if seen_anchor else None
+                            else:
+                                cur_level = lvl
+                        if include_following:
+                            matches.append(row)
+                        elif line_matches(raw, ts, lvl):
+                            matches.append(row)
+                            include_following = seen_anchor
                     if total and row % 100000 == 0:
                         percent = int(row * 100 / total)
                         if percent != last_percent:
@@ -968,18 +1287,18 @@ class LogTableModel(QAbstractTableModel):
 
     def _fg_spans(self, text):
         """Foreground color spans: the log-level word, any method:[name],
-        and any embedded JSON object/array."""
+        and any embedded JSON / XML payload."""
         spans = []
         window = text[:LEVEL_SCAN_WINDOW]
-        for _level, color, pattern in LEVEL_PATTERNS:
+        for level, pattern in LEVEL_PATTERNS:
             m = pattern.search(window)
             if m:
-                spans.append((m.start(), m.end(), color))
+                spans.append((m.start(), m.end(), level_color(level)))
                 break
         for m in METHOD_PATTERN.finditer(text):
             spans.append((m.start(2), m.end(2), ACCENT_2))
-        for s, e in find_json_spans(text):
-            spans.append((s, e, JSON_COLOR))
+        for s, e, kind in find_structured_spans(text):
+            spans.append((s, e, JSON_COLOR if kind == 'json' else XML_COLOR))
         spans.sort(key=lambda s: s[0])
         return spans
 
@@ -1289,7 +1608,7 @@ class LogTableView(QTableView):
     the browser version of this tool.
     """
 
-    json_clicked = Signal(str)  # emitted with the exact matched JSON span text
+    structured_clicked = Signal(str, str)  # (kind 'json'|'xml', exact matched span text)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1302,17 +1621,17 @@ class LogTableView(QTableView):
     def set_line_delegate(self, delegate):
         self.line_delegate = delegate
 
-    def _json_span_at(self, row, offset):
-        """The matched JSON text at (row, char_offset), or None — used to
-        tell a plain click on a highlighted JSON span apart from a click
-        anywhere else in the text column."""
+    def _structured_span_at(self, row, offset):
+        """(kind, text) of the highlighted JSON/XML span at (row,
+        char_offset), or None — used to tell a plain click on a highlighted
+        payload apart from a click anywhere else in the text column."""
         model = self.model()
         if model is None or row < 0 or row >= model.rowCount():
             return None
         text = model.index(row, 2).data(Qt.DisplayRole) or ""
-        for s, e in find_json_spans(text):
+        for s, e, kind in find_structured_spans(text):
             if s <= offset < e:
-                return text[s:e]
+                return kind, text[s:e]
         return None
 
     # -- Hit testing --------------------------------------------------
@@ -1398,9 +1717,9 @@ class LogTableView(QTableView):
             # text (e.g. to copy it) still works exactly as before.
             if self.text_sel_anchor is not None and self.text_sel_anchor == self.text_sel_end:
                 row, offset = self.text_sel_anchor
-                span_text = self._json_span_at(row, offset)
-                if span_text:
-                    self.json_clicked.emit(span_text)
+                hit = self._structured_span_at(row, offset)
+                if hit:
+                    self.structured_clicked.emit(hit[0], hit[1])
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -1468,7 +1787,16 @@ class LogLensWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"Log Lens v{VERSION}")
-        self.resize(1320, 820)
+        # Never open larger than the usable screen — on a small/scaled
+        # display a fixed 1320x820 pushed the bottom of the window (and the
+        # table's horizontal scrollbar) off-screen.
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            self.resize(min(1320, avail.width() - 40), min(820, avail.height() - 60))
+        else:
+            self.resize(1320, 820)
+        self.setMinimumSize(820, 520)
         self.setAcceptDrops(True)
         self.setWindowIcon(app_icon())
 
@@ -1494,7 +1822,11 @@ class LogLensWindow(QMainWindow):
         self.wrap_resize_debounce.setInterval(150)
         self.wrap_resize_debounce.timeout.connect(self._relayout_rows)
 
+        self._nowrap_width = 0  # widest text seen so far (unwrapped mode horizontal range)
+
         self._build_ui()
+        self._update_theme_button()
+        self._restyle_level_chips()
 
     # -- UI construction ---------------------------------------------------
     def _build_ui(self):
@@ -1529,7 +1861,7 @@ class LogLensWindow(QMainWindow):
         title = QLabel("Log Lens")
         title.setObjectName("titleLabel")
         version_label = QLabel(f"v{VERSION}")
-        version_label.setStyleSheet(f"color:{TEXT_DIM}; font-size:10px;")
+        version_label.setObjectName("versionLabel")
         self.filename_label = QLabel("")
         self.filename_label.setObjectName("filenameLabel")
         self.filename_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -1538,6 +1870,11 @@ class LogLensWindow(QMainWindow):
         title_row.addWidget(version_label)
         title_row.addStretch(1)
         title_row.addWidget(self.filename_label)
+        self.theme_btn = QPushButton()
+        self.theme_btn.setToolTip("Switch between dark and light theme")
+        self.theme_btn.setStyleSheet("QPushButton { padding: 3px 10px; font-size: 11px; }")
+        self.theme_btn.clicked.connect(self.toggle_theme)
+        title_row.addWidget(self.theme_btn)
         v.addLayout(title_row)
 
         toolbar = QHBoxLayout()
@@ -1572,6 +1909,7 @@ class LogLensWindow(QMainWindow):
         kw_scroll.setWidget(self.keyword_groups_container)
         kw_scroll.setWidgetResizable(True)
         kw_scroll.setFixedHeight(150)
+        self.kw_scroll = kw_scroll
         kw_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         kw_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         kw_scroll.setFrameShape(QFrame.NoFrame)
@@ -1648,7 +1986,7 @@ class LogLensWindow(QMainWindow):
         kw_header.setContentsMargins(0, 0, 0, 0)
         kw_header.setSpacing(6)
         kw_label = QLabel("Keyword / Text / Trace / Request Id")
-        kw_label.setStyleSheet(f"color:{TEXT_DIM}; font-size:10px;")
+        kw_label.setObjectName("dimLabel")
         kw_header.addWidget(kw_label)
         self.kw_minimize_btn = QPushButton("▾ Minimize")
         self.kw_minimize_btn.setStyleSheet("QPushButton { padding: 3px 8px; font-size: 11px; }")
@@ -1657,7 +1995,7 @@ class LogLensWindow(QMainWindow):
         kw_header.addWidget(self.kw_minimize_btn)
         kw_header.addSpacing(12)
         combine_label = QLabel("Combine filters")
-        combine_label.setStyleSheet(f"color:{TEXT_DIM}; font-size:10px;")
+        combine_label.setObjectName("dimLabel")
         kw_header.addWidget(combine_label)
         self.combine_combo = QComboBox()
         self.combine_combo.addItem("Match ALL (AND)", "and")
@@ -1694,8 +2032,7 @@ class LogLensWindow(QMainWindow):
         col = QVBoxLayout()
         col.setSpacing(3)
         label = QLabel(label_text if label_text else " ")
-        color = TEXT_DIM if label_text else "transparent"
-        label.setStyleSheet(f"color:{color}; font-size:10px; padding-left:2px;")
+        label.setObjectName("dimLabel" if label_text else "ghostLabel")
         col.addWidget(label)
         col.addWidget(widget)
         return col
@@ -1883,34 +2220,51 @@ class LogLensWindow(QMainWindow):
         if had_text:
             self.debounce.start()
 
+    LEVEL_CHIPS = (
+        ('error', "ERROR / FATAL"),
+        ('warn', "WARN"),
+        ('info', "INFO"),
+        ('debug', "DEBUG / TRACE"),
+    )
+
     def _build_level_legend(self):
+        """The colour key doubles as a filter: each level is a toggle chip.
+        With none selected every level is shown; select one or more to keep
+        only those levels (a stack trace stays attached to its ERROR line)."""
         row = QWidget()
         h = QHBoxLayout(row)
         h.setContentsMargins(0, 8, 0, 0)
-        h.setSpacing(16)
-        for color, label in (
-            (LVL_ERROR, "ERROR / FATAL"),
-            (LVL_WARN, "WARN"),
-            (LVL_INFO, "INFO"),
-            (LVL_DEBUG, "DEBUG / TRACE"),
-        ):
-            h.addWidget(self._legend_item(color, label))
+        h.setSpacing(8)
+        caption = QLabel("Level")
+        caption.setObjectName("dimLabel")
+        h.addWidget(caption)
+        self.level_chips = {}
+        for key, label in self.LEVEL_CHIPS:
+            chip = QPushButton(label)
+            chip.setCheckable(True)
+            chip.setCursor(Qt.PointingHandCursor)
+            chip.setToolTip(f"Show only {label} lines (combine several to show any of them)")
+            chip.toggled.connect(lambda _=None: self.debounce.start())
+            chip.toggled.connect(lambda _=None: self._restyle_level_chips())
+            self.level_chips[key] = chip
+            h.addWidget(chip)
         h.addStretch(1)
         return row
 
-    def _legend_item(self, color, text):
-        item = QWidget()
-        h = QHBoxLayout(item)
-        h.setContentsMargins(0, 0, 0, 0)
-        h.setSpacing(6)
-        dot = QLabel()
-        dot.setFixedSize(8, 8)
-        dot.setStyleSheet(f"background:{color}; border-radius:2px;")
-        label = QLabel(text)
-        label.setStyleSheet(f"color:{TEXT_DIM}; font-size:10.5px;")
-        h.addWidget(dot)
-        h.addWidget(label)
-        return item
+    def _restyle_level_chips(self):
+        """Colour the chips from the active theme: outlined with a coloured
+        label when off, filled with the level colour when on."""
+        for key, chip in self.level_chips.items():
+            color = level_color(key)
+            chip.setStyleSheet(
+                f"QPushButton {{ color:{color}; background:transparent; border:1px solid {color}; "
+                f"border-radius:10px; padding:2px 10px; font-size:11px; font-weight:600; }}"
+                f"QPushButton:hover {{ background:{PANEL_2}; border:1px solid {color}; }}"
+                f"QPushButton:checked {{ background:{color}; color:{CHIP_TEXT}; border:1px solid {color}; }}"
+            )
+
+    def selected_levels(self):
+        return [k for k in LEVEL_ORDER if self.level_chips[k].isChecked()]
 
     def _build_statusbar(self):
         bar = QFrame()
@@ -1931,9 +2285,10 @@ class LogLensWindow(QMainWindow):
         row2.setContentsMargins(0, 0, 0, 0)
         row2.setSpacing(16)
         self.filter_expr_label = QLabel("")
+        self.filter_expr_label.setWordWrap(True)
+        self.filter_expr_label.setTextFormat(Qt.RichText)
         self.filter_expr_label.setVisible(False)
-        row2.addWidget(self.filter_expr_label)
-        row2.addStretch(1)
+        row2.addWidget(self.filter_expr_label, 1)
         outer.addLayout(row2)
 
         return bar
@@ -1967,7 +2322,7 @@ class LogLensWindow(QMainWindow):
         # one hook covers every case where a previously-selected row's text
         # could no longer exist or now mean something different.
         self.model.modelReset.connect(self.table.clear_text_selection)
-        self.table.json_clicked.connect(self._show_json_dialog)
+        self.table.structured_clicked.connect(self._show_structured_dialog)
         self.source_delegate = SourceBadgeDelegate(self.model)
         self.lineno_delegate = LineNoDelegate()
         self.line_delegate = LogLineDelegate(self.model)
@@ -1982,6 +2337,13 @@ class LogLensWindow(QMainWindow):
         self.table.setWordWrap(False)  # we lay out wrapped text ourselves in the delegate
         self.table.setAlternatingRowColors(False)
         self.table.setEditTriggers(QTableView.NoEditTriggers)
+        # Qt's default is to scroll horizontally one *column* at a time. With
+        # a single huge text column that means the scrollbar has a range of
+        # ~1 step and a handle as wide as the whole track — i.e. it looks like
+        # there is no horizontal scrollbar at all. Scroll by pixel instead.
+        self.table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
 
         # Column 2 (the log text) supports real cursor-drag character
         # selection (see LogTableView) — click and drag across the text,
@@ -2006,6 +2368,29 @@ class LogLensWindow(QMainWindow):
         self.set_wrap_enabled(True)  # matches the web version's default (wrapped)
         return self.table
 
+    # -- Theme ---------------------------------------------------------------
+    def _update_theme_button(self):
+        # Label says what a click will switch *to*.
+        self.theme_btn.setText("☀ Light theme" if CURRENT_THEME == "dark" else "☾ Dark theme")
+
+    def toggle_theme(self):
+        new = "light" if CURRENT_THEME == "dark" else "dark"
+        self.set_theme(new)
+
+    def set_theme(self, name, persist=True):
+        apply_theme(name)
+        QApplication.instance().setStyleSheet(build_stylesheet())
+        self._update_theme_button()
+        self._restyle_level_chips()
+        if persist:
+            try:
+                QSettings("LogLens", "LogLens").setValue("theme", name)
+            except Exception:
+                pass
+        if self.files:
+            self.update_status()
+        self.table.viewport().update()
+
     def set_wrap_enabled(self, enabled):
         """Toggle between wrapped rows (matches the web version, variable
         row height) and single-line rows with horizontal scroll (fixed
@@ -2024,7 +2409,8 @@ class LogLensWindow(QMainWindow):
             vh.setDefaultSectionSize(ROW_HEIGHT)  # estimate for not-yet-visible rows
         else:
             hh.setSectionResizeMode(2, QHeaderView.Fixed)
-            self.table.setColumnWidth(2, 20000)
+            self._nowrap_width = 0
+            self.table.setColumnWidth(2, max(self.table.viewport().width(), 600))
             # Wrapped mode records an explicit height per visited row (via
             # setRowHeight in _update_visible_row_heights); switching back
             # doesn't discard those on its own, so rows would keep their old
@@ -2045,11 +2431,64 @@ class LogLensWindow(QMainWindow):
             if col_width > 0:
                 self.line_delegate.wrap_width = col_width
             self._update_visible_row_heights()
+        else:
+            self._update_nowrap_width()
         self.table.viewport().update()
 
     def _on_scroll(self, _value):
         if self.wrap_checkbox.isChecked():
             self._update_visible_row_heights()
+        else:
+            self._update_nowrap_width()
+
+    def _update_nowrap_width(self):
+        """Unwrapped mode: size the text column to the widest line seen on
+        screen so far, so the horizontal scrollbar has a real range (and a
+        usable handle) instead of a fixed 20000px column. Only ever grows
+        until the next reset, so it never jumps under the cursor."""
+        row_count = self.model.rowCount()
+        viewport_w = self.table.viewport().width()
+        if row_count == 0:
+            self.table.setColumnWidth(2, max(viewport_w, 600))
+            return
+        top = self.table.rowAt(0)
+        if top == -1:
+            top = 0
+        bottom = self.table.rowAt(max(0, self.table.viewport().height() - 1))
+        if bottom == -1:
+            bottom = min(row_count - 1, top + 60)
+        fm = self.table.fontMetrics()
+        widest = self._nowrap_width
+        for row in range(top, min(row_count - 1, bottom + 3) + 1):
+            text = self.model.data(self.model.index(row, 2), Qt.DisplayRole) or ""
+            widest = max(widest, fm.horizontalAdvance(text[:20000]) + 2 * LogLineDelegate.PAD_X + 24)
+        self._nowrap_width = min(widest, 400000)
+        hidden_cols = (0 if self.table.isColumnHidden(0) else self.table.columnWidth(0)) + self.table.columnWidth(1)
+        target = max(self._nowrap_width, viewport_w - hidden_cols, 600)
+        if self.table.columnWidth(2) != target:
+            self.table.setColumnWidth(2, target)
+
+    def _fit_keyword_area(self):
+        """Keep the search-builder area proportional to the window so on a
+        small screen (or after un-maximizing) it can't push the table and its
+        scrollbars off the bottom."""
+        if not hasattr(self, "kw_scroll"):
+            return
+        h = self.height()
+        self.kw_scroll.setFixedHeight(max(84, min(170, int(h * 0.19))))
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.WindowStateChange:
+            # Maximize / restore / minimize-restore: the table's viewport
+            # changes size after the state flips, so re-flow on the next tick.
+            QTimer.singleShot(0, self._after_window_state_change)
+
+    def _after_window_state_change(self):
+        self._fit_keyword_area()
+        self._relayout_rows()
+        self.table.horizontalScrollBar().update()
+        self.table.verticalScrollBar().update()
 
     def _update_visible_row_heights(self):
         """Compute and set exact wrapped heights for just the rows on
@@ -2084,8 +2523,8 @@ class LogLensWindow(QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self.wrap_checkbox.isChecked():
-            self.wrap_resize_debounce.start()
+        self._fit_keyword_area()
+        self.wrap_resize_debounce.start()  # re-flows wrapped rows / unwrapped width
 
     # -- Drag & drop ---------------------------------------------------
     def dragEnterEvent(self, event):
@@ -2219,12 +2658,10 @@ class LogLensWindow(QMainWindow):
             dot.setFixedSize(8, 8)
             dot.setStyleSheet(f"background:{lf.color}; border-radius:2px;")
             name = QLabel(lf.name)
-            name.setStyleSheet(f"color:{TEXT_DIM}; font-size:10.5px;")
+            name.setObjectName("legendName")
             remove_btn = QPushButton("×")
+            remove_btn.setObjectName("ghostBtn")
             remove_btn.setFixedWidth(18)
-            remove_btn.setStyleSheet(
-                f"border:none; background:transparent; color:{TEXT_DIM}; font-size:13px; padding:0;"
-            )
             remove_btn.setToolTip(f"Remove {lf.name}")
             remove_btn.clicked.connect(lambda _=None, n=lf.name: self.remove_file(n))
             h.addWidget(dot)
@@ -2298,6 +2735,11 @@ class LogLensWindow(QMainWindow):
         self.combine_combo.blockSignals(True)
         self.combine_combo.setCurrentIndex(0)
         self.combine_combo.blockSignals(False)
+        for chip in self.level_chips.values():
+            chip.blockSignals(True)
+            chip.setChecked(False)
+            chip.blockSignals(False)
+        self._restyle_level_chips()
         self.run_filter()
 
     def run_filter(self):
@@ -2328,6 +2770,7 @@ class LogLensWindow(QMainWindow):
         from_dt = parse_datetime_field(self.from_input.text())
         to_dt = parse_datetime_field(self.to_input.text())
         combine_mode = self.combine_combo.currentData()
+        levels = self.selected_levels()
 
         kw_re_str = None
         if all_terms:
@@ -2345,7 +2788,7 @@ class LogLensWindow(QMainWindow):
                 return
         self.model.set_highlight(kw_re_str, case_sensitive)
 
-        no_filter = not kw_groups and from_dt is None and to_dt is None
+        no_filter = not kw_groups and from_dt is None and to_dt is None and not levels
         if no_filter:
             if self.filter_worker is not None:
                 self.filter_worker.cancel()
@@ -2369,7 +2812,7 @@ class LogLensWindow(QMainWindow):
         self.status_label.setText("Filtering… 0%")
         worker = FilterWorker(
             self.model.files, self.model.order_file, self.model.order_line, self.model.total_rows,
-            kw_groups, case_sensitive, regex_mode, from_dt, to_dt, combine_mode
+            kw_groups, case_sensitive, regex_mode, from_dt, to_dt, combine_mode, levels
         )
         self.filter_worker = worker
         worker.progress.connect(lambda p: self.status_label.setText(f"Filtering… {p}%"))
@@ -2380,6 +2823,7 @@ class LogLensWindow(QMainWindow):
     def _on_filtered(self, worker, matches, total):
         if worker is not self.filter_worker:
             return  # superseded by a newer search
+        self._nowrap_width = 0
         self.model.set_filtered(matches)
         self._relayout_rows()
         self.export_btn.setEnabled(True)
@@ -2415,9 +2859,7 @@ class LogLensWindow(QMainWindow):
 
     def build_filter_expression(self):
         """Human-readable form of the active keyword filter, e.g.
-        '(A OR B) AND C' or '((A OR B) AND C) OR D' — shown in the status
-        line so the boolean logic that's actually being applied is visible
-        at a glance instead of something you have to reason through."""
+        '(A OR B) AND C' or '((A OR B) AND C) OR D'."""
         multi = len(self.keyword_groups) > 1
         group_exprs = [self._describe_container(g, wrap=multi) for g in self.keyword_groups]
         group_exprs = [e for e in group_exprs if e]
@@ -2428,15 +2870,69 @@ class LogLensWindow(QMainWindow):
         mode_str = " OR " if self.combine_combo.currentData() == "or" else " AND "
         return mode_str.join(group_exprs)
 
+    def build_filter_summary(self):
+        """Every criterion currently applied, as rich text for the status
+        line: keyword expression, level chips, date range, search options and
+        how they combine. Returns None when nothing is applied."""
+        esc = html.escape
+        chunks = []   # (label, value-html)
+
+        expr = self.build_filter_expression()
+        if expr:
+            chunks.append(("Text", esc(expr)))
+
+        levels = self.selected_levels()
+        if levels:
+            names = {'error': 'ERROR/FATAL', 'warn': 'WARN', 'info': 'INFO', 'debug': 'DEBUG/TRACE'}
+            parts = [f'<span style="color:{level_color(k)}">{names[k]}</span>' for k in levels]
+            chunks.append(("Level", " or ".join(parts)))
+
+        from_text = self.from_input.text().strip()
+        to_text = self.to_input.text().strip()
+        from_ok = parse_datetime_field(from_text) is not None
+        to_ok = parse_datetime_field(to_text) is not None
+        date_bits = []
+        if from_ok:
+            date_bits.append(f"from {esc(from_text)}")
+        if to_ok:
+            date_bits.append(f"to {esc(to_text)}")
+        if date_bits:
+            chunks.append(("Date", " ".join(date_bits)))
+        ignored = [t for t, ok in ((from_text, from_ok), (to_text, to_ok)) if t and not ok]
+        if ignored:
+            chunks.append(("Ignored (bad date)", esc(", ".join(ignored))))
+
+        if not chunks:
+            return None
+
+        opts = []
+        if expr:
+            if self.case_checkbox.isChecked():
+                opts.append("case-sensitive")
+            if self.regex_checkbox.isChecked():
+                opts.append("regex")
+        if opts:
+            chunks.append(("Options", esc(", ".join(opts))))
+
+        # How units are joined: text groups and the date range follow the
+        # "Combine filters" box; level chips always narrow the result (AND).
+        n_units = len([g for g in self.keyword_groups if self._describe_container(g, wrap=False)]) + (1 if date_bits else 0)
+        if n_units > 1:
+            chunks.append(("Combine", "ALL (AND)" if self.combine_combo.currentData() == "and" else "ANY (OR)"))
+
+        sep = f' <span style="color:{TEXT_DIM}">&nbsp;|&nbsp;</span> '
+        body = sep.join(f'{lab}: <b style="color:{ACCENT}">{val}</b>' for lab, val in chunks)
+        return f"Filter &mdash; {body}"
+
     def update_status(self):
         if not self.files:
             self.status_label.setText("No file loaded")
             self.filter_expr_label.setVisible(False)
             return
         if len(self.files) == 1:
-            current_name = self.files[0].name
+            current_name = html.escape(self.files[0].name)
         else:
-            current_name = f"{len(self.files)} files (" + ", ".join(f.name for f in self.files) + ")"
+            current_name = f"{len(self.files)} files (" + html.escape(", ".join(f.name for f in self.files)) + ")"
 
         parts = [f"File: <b>{current_name}</b>"]
         if len(self.files) > 1:
@@ -2448,32 +2944,37 @@ class LogLensWindow(QMainWindow):
             parts.append("Showing all lines")
         self.status_label.setText("&nbsp;&nbsp;&nbsp;".join(parts))
 
-        expr = self.build_filter_expression()
-        if expr:
-            self.filter_expr_label.setText(f'Filter: <b style="color:{ACCENT}">{expr}</b>')
+        summary = self.build_filter_summary()
+        if summary:
+            self.filter_expr_label.setText(summary)
             self.filter_expr_label.setVisible(True)
         else:
             self.filter_expr_label.setVisible(False)
 
     # -- Copy ------------------------------------------------------------
-    # -- JSON pretty-print dialog -----------------------------------------
-    def _show_json_dialog(self, raw_text):
-        pretty, was_valid = prettify_json_text(raw_text)
+    # -- JSON / XML pretty-print dialog -------------------------------------
+    def _show_structured_dialog(self, kind, raw_text):
+        if kind == 'xml':
+            pretty, was_valid = prettify_xml_text(raw_text)
+            title = "XML" if was_valid else "XML (best-effort formatting)"
+            warn_text = ("This XML isn't strictly well-formed (stray entities or unescaped "
+                         "characters in the source log) — it has been indented on a best-effort basis.")
+        else:
+            pretty, was_valid = prettify_json_text(raw_text)
+            title = "JSON" if was_valid else "JSON (best-effort formatting)"
+            warn_text = ("Couldn't fully parse this as strict JSON (likely unescaped nested "
+                         "quotes in the source log) — Prettify falls back to the original text.")
 
         dialog = QDialog(self)
-        dialog.setWindowTitle("JSON" if was_valid else "JSON (best-effort formatting)")
+        dialog.setWindowTitle(title)
         dialog.resize(720, 560)
-        dialog.setStyleSheet(f"QDialog {{ background: {BG}; }}")
 
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(14, 14, 14, 14)
         layout.setSpacing(10)
 
         if not was_valid:
-            warning = QLabel(
-                "Couldn't fully parse this as strict JSON (likely unescaped nested "
-                "quotes in the source log) — Prettify falls back to the original text."
-            )
+            warning = QLabel(warn_text)
             warning.setWordWrap(True)
             warning.setStyleSheet(f"color:{LVL_WARN}; font-size:11px;")
             layout.addWidget(warning)
@@ -2481,16 +2982,14 @@ class LogLensWindow(QMainWindow):
         view = QTextEdit()
         view.setReadOnly(True)
         view.setFont(QFont("Consolas", 10))
-        view.setStyleSheet(
-            f"QTextEdit {{ background:{PANEL}; color:{TEXT}; border:1px solid {LINE}; "
-            f"selection-background-color:{ACCENT_2}; }}"
-        )
+        view.setLineWrapMode(QTextEdit.NoWrap)
         layout.addWidget(view, 1)
 
-        # Starts on the prettified view (when parsing succeeded); the toggle
-        # switches to the exact original matched text and back, so you can
-        # get at either form — formatted for reading, raw for an exact copy.
-        state = {"showing_pretty": was_valid}
+        # Starts on the prettified view; the toggle switches to the exact
+        # original matched text and back. XML is always indentable (the
+        # tokenizer doesn't need strict validity); JSON only when it parsed.
+        can_pretty = (kind == 'xml') or was_valid
+        state = {"showing_pretty": can_pretty}
 
         def render():
             view.setPlainText(pretty if state["showing_pretty"] else raw_text)
@@ -2517,6 +3016,10 @@ class LogLensWindow(QMainWindow):
         render()
 
         dialog.exec()
+
+    # Backwards-compatible alias (v2.x name).
+    def _show_json_dialog(self, raw_text):
+        self._show_structured_dialog('json', raw_text)
 
     def copy_selected_rows(self):
         if not self.files:
@@ -2609,7 +3112,13 @@ def main():
             pass
 
     app = QApplication(sys.argv)
-    app.setStyleSheet(STYLESHEET)
+    saved_theme = "dark"
+    try:
+        saved_theme = str(QSettings("LogLens", "LogLens").value("theme", "dark"))
+    except Exception:
+        pass
+    apply_theme(saved_theme)
+    app.setStyleSheet(build_stylesheet())
     app.setWindowIcon(app_icon())
     win = LogLensWindow()
     win.show()
