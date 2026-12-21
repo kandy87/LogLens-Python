@@ -51,13 +51,13 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QMainWindow, QMenu, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QLineEdit, QPushButton, QCheckBox, QComboBox, QFileDialog, QTableView,
     QHeaderView, QStyledItemDelegate, QStyle, QStackedWidget, QFrame, QScrollArea,
-    QDialog, QTextEdit, QListWidget, QSplitter, QSpinBox
+    QDialog, QTextEdit, QListWidget, QSplitter, QSpinBox, QMessageBox
 )
 
 # ---------------------------------------------------------------------------
 # Theme (mirrors the original web UI's CSS variables)
 # ---------------------------------------------------------------------------
-VERSION = "3.1.0"
+VERSION = "3.1.1"
 
 FONT_FAMILY = "Consolas, 'IBM Plex Mono', 'Courier New', monospace"
 
@@ -1994,14 +1994,92 @@ class CallWorker(QThread):
 
 
 # -- Claude ----------------------------------------------------------------
-def claude_headers(key):
-    return {"x-api-key": key, "anthropic-version": ANTHROPIC_VERSION}
+def claude_headers(key, token=""):
+    h = {"anthropic-version": ANTHROPIC_VERSION}
+    if token:                      # gateway / proxy style (ANTHROPIC_AUTH_TOKEN)
+        h["Authorization"] = "Bearer " + token
+    if key:
+        h["x-api-key"] = key
+    return h
 
 
-def claude_whoami(key):
-    """Validates the key with a cheap call; returns the list of model ids."""
-    data = _get_json(ANTHROPIC_MODELS_URL + "?limit=100", claude_headers(key), 20)
-    return [m.get("id", "") for m in data.get("data", []) if m.get("id")]
+def claude_url(base, kind):
+    """Messages / models URL for the default API or a custom base URL
+    (ANTHROPIC_BASE_URL from Claude Code settings, e.g. a company gateway)."""
+    base = (base or "").strip().rstrip('/')
+    if not base:
+        return ANTHROPIC_API_URL if kind == "messages" else ANTHROPIC_MODELS_URL
+    if base.endswith("/v1"):
+        base = base[:-3]
+    return f"{base}/v1/{kind}"
+
+
+def claude_whoami(key, token="", base="", model=""):
+    """Validates the credentials with a cheap call; returns the model ids
+    (empty list when a gateway has no models endpoint)."""
+    hdr = claude_headers(key, token)
+    try:
+        data = _get_json(claude_url(base, "models") + "?limit=100", hdr, 20)
+        return [m.get("id", "") for m in data.get("data", []) if m.get("id")]
+    except urllib.error.HTTPError as e:
+        if e.code not in (404, 405):
+            raise
+    body = json.dumps({"model": model or DEFAULT_CLAUDE_MODEL, "max_tokens": 1,
+                       "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8")
+    h = dict(hdr)
+    h["content-type"] = "application/json"
+    req = urllib.request.Request(claude_url(base, "messages"), data=body, method="POST", headers=h)
+    urllib.request.urlopen(req, timeout=30).read()
+    return []
+
+
+# -- Claude Code settings (the config the IntelliJ plugin / CLI uses) ---------
+def claude_code_dir():
+    return os.path.join(os.path.expanduser("~"), ".claude")
+
+
+def read_claude_code_config(config_dir=None):
+    """Reads Claude Code's own configuration — the same files the IntelliJ
+    IDEA plugin and the CLI use: ~/.claude/settings.json and
+    settings.local.json ('env' block and 'apiKeyHelper'), then the process
+    environment. Returns a dict (values never logged) with 'found' = list of
+    source names. Subscription (claude.ai) OAuth logins are deliberately NOT
+    read: Anthropic does not allow other apps to use them."""
+    d = config_dir or claude_code_dir()
+    env, helper, found = {}, "", []
+    for name in ("settings.json", "settings.local.json"):
+        path = os.path.join(d, name)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        found.append(name)
+        e = data.get("env")
+        if isinstance(e, dict):
+            env.update({str(k): str(v) for k, v in e.items() if v is not None})
+        if isinstance(data.get("apiKeyHelper"), str):
+            helper = data["apiKeyHelper"]
+    for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL"):
+        if k not in env and os.environ.get(k):
+            env[k] = os.environ[k]
+            found.append(f"{k} (environment)")
+    return {"api_key": env.get("ANTHROPIC_API_KEY", "").strip(), "auth_token": env.get("ANTHROPIC_AUTH_TOKEN", "").strip(),
+            "base_url": env.get("ANTHROPIC_BASE_URL", "").strip(),
+            "model": (env.get("ANTHROPIC_MODEL") or env.get("ANTHROPIC_DEFAULT_SONNET_MODEL") or "").strip(),
+            "helper": helper.strip(), "found": found, "dir": d,
+            "oauth_only": os.path.exists(os.path.join(d, ".credentials.json"))}
+
+
+def run_key_helper(command):
+    """Runs Claude Code's apiKeyHelper command and returns its output."""
+    import subprocess
+    out = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=20)
+    if out.returncode != 0:
+        raise RuntimeError((out.stderr or "apiKeyHelper failed").strip()[:200])
+    return out.stdout.strip()
 
 
 # -- Jira ------------------------------------------------------------------
@@ -2185,8 +2263,8 @@ def fetch_git_code(provider, base, token, repo, ref, evidence, limit=GIT_MAX_FIL
 
 # -- connections storage ----------------------------------------------------
 SESSION = {}   # in-memory credentials for this run
-_SECRET_KEYS = {"claude": {"api_key"}, "jira": {"token"}, "git": {"token"}}
-_FIELDS = {"claude": ["api_key", "model", "user"], "jira": ["base", "email", "token", "user"],
+_SECRET_KEYS = {"claude": {"api_key", "auth_token"}, "jira": {"token"}, "git": {"token"}}
+_FIELDS = {"claude": ["api_key", "auth_token", "base_url", "model", "user"], "jira": ["base", "email", "token", "user"],
            "git": ["provider", "base", "token", "user", "repo"]}
 
 
@@ -2197,9 +2275,11 @@ def conn_get(name):
     out.update(SESSION.get(name, {}))
     if name == "claude":
         out["model"] = out.get("model") or DEFAULT_CLAUDE_MODEL
-        if not out.get("api_key"):
+        if not out.get("api_key") and not out.get("auth_token"):
             out["api_key"] = os.environ.get("ANTHROPIC_API_KEY", "").strip()
-            out["from_env"] = bool(out["api_key"])
+            out["auth_token"] = os.environ.get("ANTHROPIC_AUTH_TOKEN", "").strip()
+            out["base_url"] = out.get("base_url") or os.environ.get("ANTHROPIC_BASE_URL", "").strip()
+            out["from_env"] = bool(out["api_key"] or out["auth_token"])
     if name == "git":
         out["provider"] = out.get("provider") or "GitHub"
     return out
@@ -2226,7 +2306,7 @@ def conn_clear(name):
 def conn_signed_in(name):
     c = conn_get(name)
     if name == "claude":
-        return bool(c.get("api_key")) and (bool(c.get("user")) or bool(c.get("from_env")))
+        return bool(c.get("api_key") or c.get("auth_token")) and (bool(c.get("user")) or bool(c.get("from_env")))
     return bool(c.get("token")) and bool(c.get("user"))
 
 
@@ -2271,9 +2351,10 @@ class AnalyzeWorker(QThread):
     done = Signal(str)
     failed = Signal(str)
 
-    def __init__(self, api_key, model, system, user_text):
+    def __init__(self, api_key, model, system, user_text, token="", base=""):
         super().__init__()
         self.api_key, self.model, self.system, self.user_text = api_key, model, system, user_text
+        self.token, self.base = token, base
         self._cancelled = False
 
     def cancel(self):
@@ -2282,9 +2363,9 @@ class AnalyzeWorker(QThread):
     def run(self):
         body = {"model": self.model, "max_tokens": ANALYSIS_MAX_TOKENS, "stream": True,
                 "system": self.system, "messages": [{"role": "user", "content": self.user_text}]}
-        headers = dict(claude_headers(self.api_key))
+        headers = dict(claude_headers(self.api_key, self.token))
         headers.update({"content-type": "application/json", "accept": "text/event-stream"})
-        req = urllib.request.Request(ANTHROPIC_API_URL, data=json.dumps(body).encode('utf-8'),
+        req = urllib.request.Request(claude_url(self.base, "messages"), data=json.dumps(body).encode('utf-8'),
                                      method="POST", headers=headers)
         usage_in = usage_out = 0
         stop = ""
@@ -2335,7 +2416,7 @@ class ConnectionsDialog(QDialog):
     def __init__(self, parent):
         super().__init__(parent)
         self.setWindowTitle("Connections — Claude, Jira, Git")
-        self.resize(700, 820)
+        self.resize(700, 900)
         self._workers = []
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 14, 14, 14)
@@ -2370,6 +2451,20 @@ class ConnectionsDialog(QDialog):
         self.claude_key.setEchoMode(QLineEdit.Password)
         self.claude_key.setPlaceholderText("sk-ant-…  (or leave empty to use the ANTHROPIC_API_KEY variable)")
         cl.addWidget(self.claude_key)
+        imp_row = QHBoxLayout()
+        self.cc_btn = QPushButton("Import from Claude Code settings (IntelliJ)")
+        self.cc_btn.setToolTip("Reads ~/.claude/settings.json — the same config the Claude Code plugin in IntelliJ IDEA uses")
+        self.cc_btn.clicked.connect(self.import_claude_code)
+        imp_row.addWidget(self.cc_btn)
+        imp_row.addStretch(1)
+        cl.addLayout(imp_row)
+        self.claude_base = QLineEdit(c.get("base_url", "") if not c.get("from_env") else c.get("base_url", ""))
+        self.claude_base.setPlaceholderText("API base URL — optional, e.g. a company gateway (ANTHROPIC_BASE_URL)")
+        cl.addWidget(self.claude_base)
+        self.claude_token = QLineEdit(c.get("auth_token", "") if not c.get("from_env") else "")
+        self.claude_token.setEchoMode(QLineEdit.Password)
+        self.claude_token.setPlaceholderText("Gateway auth token — optional (ANTHROPIC_AUTH_TOKEN)")
+        cl.addWidget(self.claude_token)
         self.claude_model = QComboBox()
         self.claude_model.setEditable(True)
         self.claude_model.addItems(CLAUDE_MODELS)
@@ -2484,11 +2579,50 @@ class ConnectionsDialog(QDialog):
         w.failed.connect(fail)
         w.start()
 
-    def sign_in_claude(self):
-        key = self.claude_key.text().strip() or os.environ.get("ANTHROPIC_API_KEY", "").strip()
-        if not key:
-            self.claude_status.setText("✗ Enter an API key (or set ANTHROPIC_API_KEY).")
+    def import_claude_code(self):
+        cfg = read_claude_code_config()
+        key, token, base, helper = cfg["api_key"], cfg["auth_token"], cfg["base_url"], cfg["helper"]
+        if not (key or token) and helper:
+            box = QMessageBox(self)
+            box.setWindowTitle("Run apiKeyHelper?")
+            box.setText("Your Claude Code settings use an apiKeyHelper to obtain the key. Log Lens will run this command:"
+                        f"\n\n{helper}\n\nRun it?")
+            box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+            if box.exec() != QMessageBox.Yes:
+                return
+            try:
+                key = run_key_helper(helper)
+            except Exception as e:  # noqa: BLE001
+                self.claude_status.setText(f"✗ apiKeyHelper failed: {e}")
+                self.claude_status.setStyleSheet(f"color:{LVL_ERROR};")
+                return
+        if not (key or token):
+            msg = f"✗ No API key or token found in {cfg['dir']}."
+            if cfg["oauth_only"]:
+                msg += (" Claude Code there is signed in with a claude.ai subscription, which Anthropic doesn't allow "
+                        "other apps to use — add an API key (console.anthropic.com) instead.")
+            self.claude_status.setText(msg)
+            self.claude_status.setStyleSheet(f"color:{LVL_ERROR};")
             return
+        self.claude_key.setText(key)
+        self.claude_token.setText(token)
+        self.claude_base.setText(base)
+        if cfg["model"]:
+            self.claude_model.setCurrentText(cfg["model"])
+        self.claude_status.setText("Imported from " + ", ".join(cfg["found"] or ["Claude Code helper"]) + " — verifying…")
+        self.sign_in_claude()
+
+    def sign_in_claude(self):
+        key = self.claude_key.text().strip()
+        token = self.claude_token.text().strip()
+        base = self.claude_base.text().strip()
+        if not key and not token:
+            key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+            token = os.environ.get("ANTHROPIC_AUTH_TOKEN", "").strip()
+        if not key and not token:
+            self.claude_status.setText("✗ Enter an API key (or import from Claude Code settings).")
+            return
+        model = self.claude_model.currentText().strip() or DEFAULT_CLAUDE_MODEL
 
         def ok(models):
             wanted = self.claude_model.currentText().strip() or DEFAULT_CLAUDE_MODEL
@@ -2496,9 +2630,10 @@ class ConnectionsDialog(QDialog):
                 self.claude_model.clear()
                 self.claude_model.addItems(models)
                 self.claude_model.setCurrentText(wanted if wanted in models else models[0])
-            conn_save("claude", {"api_key": self.claude_key.text().strip(), "model": self.claude_model.currentText(),
-                                 "user": "API key verified"}, self.remember.isChecked())
-        self._run("claude", lambda: claude_whoami(key), ok, self.claude_status, self.claude_in_btn)
+            conn_save("claude", {"api_key": self.claude_key.text().strip(), "auth_token": self.claude_token.text().strip(),
+                                 "base_url": base, "model": self.claude_model.currentText(),
+                                 "user": ("gateway " + base) if base else "API key verified"}, self.remember.isChecked())
+        self._run("claude", lambda: claude_whoami(key, token, base, model), ok, self.claude_status, self.claude_in_btn)
 
     def sign_in_jira(self):
         base, email, token = self.jira_base.text().strip().rstrip('/'), self.jira_email.text().strip(), self.jira_token.text().strip()
@@ -2524,6 +2659,8 @@ class ConnectionsDialog(QDialog):
     def sign_out(self, name):
         conn_clear(name)
         {"claude": self.claude_key, "jira": self.jira_token, "git": self.git_token}[name].clear()
+        if name == "claude":
+            self.claude_token.clear()
         self.refresh_statuses()
         self.changed.emit()
 
@@ -2824,7 +2961,7 @@ class AnalyseDialog(QDialog):
 
     def start_analysis(self):
         cl = conn_get("claude")
-        if not cl.get("api_key"):
+        if not (cl.get("api_key") or cl.get("auth_token")):
             self.status.setText("Not signed in to Claude — open Connections… and sign in with your API key.")
             return
         try:
@@ -2875,7 +3012,8 @@ class AnalyseDialog(QDialog):
         self.status.setText(f"Sending to {cl['model']}… ({summary})")
         self.analyse_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
-        self.worker = AnalyzeWorker(cl["api_key"], cl["model"], system, user_text)
+        self.worker = AnalyzeWorker(cl.get("api_key", ""), cl["model"], system, user_text,
+                                    cl.get("auth_token", ""), cl.get("base_url", ""))
         self.worker.chunk.connect(self._on_chunk)
         self.worker.done.connect(self._on_done)
         self.worker.failed.connect(self._on_failed)
