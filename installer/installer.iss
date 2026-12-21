@@ -11,7 +11,7 @@
 ; and a normal "Next > Next > Install > Finish" wizard.
 
 #define MyAppName "Log Lens"
-#define MyAppVersion "3.1.1"
+#define MyAppVersion "3.2.0"
 #define MyAppPublisher "Log Lens"
 #define MyAppExeName "LogLens.exe"
 

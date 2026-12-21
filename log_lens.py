@@ -57,7 +57,7 @@ from PySide6.QtWidgets import (
 # ---------------------------------------------------------------------------
 # Theme (mirrors the original web UI's CSS variables)
 # ---------------------------------------------------------------------------
-VERSION = "3.1.1"
+VERSION = "3.2.0"
 
 FONT_FAMILY = "Consolas, 'IBM Plex Mono', 'Courier New', monospace"
 
@@ -2261,11 +2261,197 @@ def fetch_git_code(provider, base, token, repo, ref, evidence, limit=GIT_MAX_FIL
     return out, len(paths), ref
 
 
+
+# -- IntelliJ IDEA / local git project import ---------------------------------
+def parse_git_remote(url):
+    """(provider, base_url, 'owner/repo', embedded_token) from a git remote URL
+    (https, ssh:// or scp-style git@host:owner/repo). base_url is '' for
+    github.com / gitlab.com."""
+    url = (url or "").strip()
+    host = path = user = pwd = ""
+    scheme, port = "https", ""
+    m = re.match(r'^(https?|ssh|git)://(?:([^:@/]+)(?::([^@/]*))?@)?([^/:]+)(?::(\d+))?/(.+)$', url)
+    if m:
+        user, pwd, host, path = m.group(2) or "", m.group(3) or "", m.group(4), m.group(6)
+        if m.group(1) in ("http", "https"):          # keep scheme/port of web remotes; ssh ports are not web ports
+            scheme, port = m.group(1), (":" + m.group(5) if m.group(5) else "")
+    else:
+        m = re.match(r'^(?:([^@]+)@)?([^:/]+):(?!//)(.+)$', url)   # git@github.com:owner/repo.git
+        if m:
+            user, host, path = m.group(1) or "", m.group(2), m.group(3)
+    if not host:
+        return None
+    path = re.sub(r'\.git$', '', path.strip('/'))
+    provider = "GitLab" if "gitlab" in host.lower() else "GitHub"
+    base = "" if host.lower() in ("github.com", "gitlab.com") else f"{scheme}://{host}{port}"
+    token = pwd if (url.lower().startswith("http") and pwd) else ""
+    return provider, base, path, token
+
+
+def read_git_project(folder):
+    """Reads <folder>/.git (or a git root named in .idea/vcs.xml): origin URL
+    and current branch. Returns dict or None."""
+    candidates = [folder]
+    try:
+        with open(os.path.join(folder, ".idea", "vcs.xml"), "r", encoding="utf-8") as f:
+            for d in re.findall(r'directory="([^"]+)"', f.read()):
+                candidates.append(d.replace("$PROJECT_DIR$", folder))
+    except OSError:
+        pass
+    for root in candidates:
+        gdir = os.path.join(root, ".git")
+        if os.path.isfile(gdir):                       # worktree / submodule: "gitdir: path"
+            try:
+                with open(gdir, "r", encoding="utf-8") as f:
+                    t = f.read().strip()
+                if t.startswith("gitdir:"):
+                    gdir = os.path.normpath(os.path.join(root, t[7:].strip()))
+            except OSError:
+                continue
+        cfg = os.path.join(gdir, "config")
+        if not os.path.isfile(cfg):
+            commondir = os.path.join(gdir, "commondir")
+            if os.path.isfile(commondir):
+                try:
+                    cfg = os.path.join(gdir, open(commondir, encoding="utf-8").read().strip(), "config")
+                except OSError:
+                    continue
+        try:
+            with open(cfg, "r", encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            continue
+        m = re.search(r'\[remote "origin"\][^\[]*?url\s*=\s*(\S+)', text) or re.search(r'\[remote "[^"]+"\][^\[]*?url\s*=\s*(\S+)', text)
+        if not m:
+            continue
+        parsed = parse_git_remote(m.group(1))
+        if not parsed:
+            continue
+        branch = ""
+        try:
+            with open(os.path.join(gdir, "HEAD"), "r", encoding="utf-8") as f:
+                hm = re.match(r'ref:\s*refs/heads/(.+)', f.read().strip())
+                branch = hm.group(1) if hm else ""
+        except OSError:
+            pass
+        provider, base, repo, token = parsed
+        return {"provider": provider, "base": base, "repo": repo, "branch": branch, "token": token,
+                "root": root, "remote": re.sub(r'//[^@/]+@', '//', m.group(1))}
+    return None
+
+
+def jetbrains_config_dirs():
+    home = os.path.expanduser("~")
+    roots = []
+    if os.name == "nt":
+        roots.append(os.path.join(os.environ.get("APPDATA", os.path.join(home, "AppData", "Roaming")), "JetBrains"))
+    elif sys.platform == "darwin":
+        roots.append(os.path.join(home, "Library", "Application Support", "JetBrains"))
+    else:
+        roots.append(os.path.join(home, ".config", "JetBrains"))
+    out = []
+    for r in roots:
+        if os.path.isdir(r):
+            out += [os.path.join(r, d) for d in sorted(os.listdir(r), reverse=True)
+                    if d.lower().startswith(("idea", "intellij"))]
+    return out
+
+
+def idea_recent_projects(limit=15):
+    """Project folders IntelliJ IDEA lists as recent (options/recentProjects.xml)."""
+    home = os.path.expanduser("~")
+    seen, out = set(), []
+    for cfg in jetbrains_config_dirs():
+        try:
+            with open(os.path.join(cfg, "options", "recentProjects.xml"), "r", encoding="utf-8", errors="replace") as f:
+                xml = f.read()
+        except OSError:
+            continue
+        for key in re.findall(r'<entry key="([^"]+)"', xml):
+            path = os.path.normpath(key.replace("$USER_HOME$", home))
+            if path not in seen and os.path.isdir(path):
+                seen.add(path)
+                out.append(path)
+    return out[:limit]
+
+
+def git_credential_lookup(host, protocol="https"):
+    """Asks git's own credential helper (Windows Credential Manager etc. — the
+    same store IntelliJ's Git uses) for the saved token of <host>. Returns the
+    password/token or ''. Never prompts."""
+    import subprocess
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
+    try:
+        out = subprocess.run(["git", "credential", "fill"], input=f"protocol={protocol}\nhost={host}\n\n",
+                             capture_output=True, text=True, timeout=20, env=env,
+                             creationflags=0x08000000 if os.name == "nt" else 0)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if out.returncode != 0:
+        return ""
+    m = re.search(r'^password=(.*)$', out.stdout, re.MULTILINE)
+    return m.group(1).strip() if m else ""
+
+
+# -- uploaded log files for analysis -------------------------------------------
+def prioritise_lines(lines, max_rows):
+    """<= max_rows lines: all of them when they fit, else ERROR/WARN lines with
+    their stack traces and one line of lead-in first, then the earliest lines."""
+    if len(lines) <= max_rows:
+        return lines
+    important, in_trace = set(), False
+    for i, t in enumerate(lines):
+        w = t[:LEVEL_SCAN_WINDOW]
+        if LEVEL_PATTERNS[0][1].search(w) or LEVEL_PATTERNS[1][1].search(w):
+            if i > 0:
+                important.add(i - 1)
+            important.add(i)
+            in_trace = True
+        elif in_trace and extract_timestamp(t) is None:
+            important.add(i)
+        else:
+            in_trace = False
+        if len(important) >= max_rows:
+            break
+    chosen = set(sorted(important)[:max_rows])
+    i = 0
+    while len(chosen) < max_rows and i < len(lines):
+        chosen.add(i)
+        i += 1
+    return [lines[i] for i in sorted(chosen)]
+
+
+def read_uploaded_logs(paths, max_rows, max_chars, max_lines_per_file=400_000):
+    """(text, description) from log files the user attached in the dialog."""
+    multi = len(paths) > 1
+    lines, total = [], 0
+    for path in paths:
+        name = os.path.basename(path)
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                for n, line in enumerate(f):
+                    if n >= max_lines_per_file:
+                        break
+                    line = line.rstrip("\r\n")
+                    lines.append(f"[{name}] {line}" if multi else line)
+        except OSError:
+            continue
+    total = len(lines)
+    if not total:
+        return "", "The attached files are empty or unreadable."
+    chosen = prioritise_lines(lines, max_rows)
+    text = "\n".join(chosen)[:max_chars]
+    desc = f"{len(chosen):,} of {total:,} lines from {len(paths)} uploaded file(s)"
+    if len(chosen) < total:
+        desc += " (ERROR/WARN entries and their stack traces prioritised)"
+    return text, desc
+
+
 # -- connections storage ----------------------------------------------------
 SESSION = {}   # in-memory credentials for this run
 _SECRET_KEYS = {"claude": {"api_key", "auth_token"}, "jira": {"token"}, "git": {"token"}}
 _FIELDS = {"claude": ["api_key", "auth_token", "base_url", "model", "user"], "jira": ["base", "email", "token", "user"],
-           "git": ["provider", "base", "token", "user", "repo"]}
+           "git": ["provider", "base", "token", "user", "repo", "branch"]}
 
 
 def conn_get(name):
@@ -2510,6 +2696,13 @@ class ConnectionsDialog(QDialog):
         self.git_token.setEchoMode(QLineEdit.Password)
         self.git_token.setPlaceholderText("Personal access token")
         gl.addWidget(self.git_token)
+        imp = QHBoxLayout()
+        self.idea_btn = QPushButton("Import from IntelliJ IDEA…")
+        self.idea_btn.setToolTip("Reads the project's git remote + branch and the token saved in Git's credential store")
+        self.idea_btn.clicked.connect(self.import_from_idea)
+        imp.addWidget(self.idea_btn)
+        imp.addStretch(1)
+        gl.addLayout(imp)
         self.git_status = lab("")
         gl.addLayout(self._buttons("git", self.sign_in_git, self.status_slot(self.git_status)))
         gl.addWidget(self.git_status)
@@ -2652,9 +2845,49 @@ class ConnectionsDialog(QDialog):
             return
 
         def ok(who):
+            prev = conn_get("git")
+            imp = getattr(self, "_idea_import", {})
             conn_save("git", {"provider": prov, "base": base, "token": token, "user": who,
-                              "repo": conn_get("git").get("repo", "")}, self.remember.isChecked())
+                              "repo": imp.get("repo", prev.get("repo", "")),
+                              "branch": imp.get("branch", prev.get("branch", ""))}, self.remember.isChecked())
         self._run("git", lambda: git_whoami(prov, base, token), ok, self.git_status, self.git_in_btn)
+
+    def import_from_idea(self):
+        menu = QMenu(self)
+        projects = idea_recent_projects()
+        for path in projects:
+            act = menu.addAction(path)
+            act.triggered.connect(lambda _=False, pth=path: self._import_project(pth))
+        if projects:
+            menu.addSeparator()
+        browse = menu.addAction("Browse for a project folder…")
+        browse.triggered.connect(self._browse_project)
+        menu.exec(self.idea_btn.mapToGlobal(self.idea_btn.rect().bottomLeft()))
+
+    def _browse_project(self):
+        d = QFileDialog.getExistingDirectory(self, "Choose your IntelliJ project (or git repository) folder")
+        if d:
+            self._import_project(d)
+
+    def _import_project(self, folder):
+        info = read_git_project(folder)
+        if not info:
+            self.git_status.setText(f"✗ No git remote found in {folder} (looked at .git and .idea/vcs.xml).")
+            self.git_status.setStyleSheet(f"color:{LVL_ERROR};")
+            return
+        self._idea_import = {"repo": info["repo"], "branch": info["branch"]}
+        self.git_provider.setCurrentText(info["provider"])
+        self.git_base.setText(info["base"])
+        host = re.sub(r'^https?://', '', info["base"]) or ("gitlab.com" if info["provider"] == "GitLab" else "github.com")
+        token = info["token"] or self.git_token.text().strip() or git_credential_lookup(host)
+        what = f"{info['repo']}" + (f" @ {info['branch']}" if info["branch"] else "")
+        if token:
+            self.git_token.setText(token)
+            self.git_status.setText(f"Imported {what} and a saved token from {host} — verifying…")
+            self.sign_in_git()
+        else:
+            self.git_status.setText(f"Imported {what}. No saved token for {host} was found — paste a personal access token above and Sign in.")
+            self.git_status.setStyleSheet("")
 
     def sign_out(self, name):
         conn_clear(name)
@@ -2678,6 +2911,7 @@ class AnalyseDialog(QDialog):
         super().__init__(main_window)
         self.win = main_window
         self.setWindowTitle("Analyse with Claude")
+        self.setAcceptDrops(True)
         self.resize(1100, 780)
         self.setWindowFlag(Qt.WindowMaximizeButtonHint, True)
         self.worker = None
@@ -2748,7 +2982,20 @@ class AnalyseDialog(QDialog):
         self.log_mode = QComboBox()
         self.log_mode.addItem("Selected lines (falls back to the filtered view)", "selection")
         self.log_mode.addItem("Filtered view only", "filtered")
+        self.log_mode.addItem("Uploaded log files (below)", "uploaded")
+        self.log_mode.currentIndexChanged.connect(lambda _i: self.refresh_log_summary())
         g.addWidget(self.log_mode)
+        self.upload_list = QListWidget()
+        self.upload_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.upload_list.setMaximumHeight(90)
+        g.addWidget(self.upload_list)
+        ur = QHBoxLayout()
+        for text, fn in (("Upload log files…", self.add_log_files), ("Remove", self.remove_log_files),
+                         ("Clear", self.clear_log_files)):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            ur.addWidget(b)
+        g.addLayout(ur)
         rr = QHBoxLayout()
         rr.addWidget(QLabel("Max rows"))
         self.max_rows = QSpinBox()
@@ -2762,6 +3009,7 @@ class AnalyseDialog(QDialog):
         rr.addWidget(refresh)
         g.addLayout(rr)
         self.log_summary = note("")
+        self.log_summary.setMinimumHeight(40)
         g.addWidget(self.log_summary)
         g.addWidget(note("Tip: filter or select the relevant lines in the main window first. With more rows than the "
                          "limit, ERROR/WARN lines (and their stack traces) are kept first."))
@@ -2844,6 +3092,11 @@ class AnalyseDialog(QDialog):
 
     # -- connections ----------------------------------------------------
     def refresh_connection_label(self):
+        g = conn_get("git")
+        if g.get("repo") and not self.git_repo.text().strip():
+            self.git_repo.setText(g["repo"])
+        if g.get("branch") and not self.git_ref.text().strip():
+            self.git_ref.setText(g["branch"])
         def dot(name, text):
             on = conn_signed_in(name)
             color = LVL_INFO if on else TEXT_DIM
@@ -2887,7 +3140,46 @@ class AnalyseDialog(QDialog):
         self.status.setText(f"Jira: {msg} — you can paste the ticket text instead.")
 
     # -- logs -----------------------------------------------------------
+    def uploaded_paths(self):
+        return [self.upload_list.item(i).text() for i in range(self.upload_list.count())]
+
+    def add_log_files(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, "Upload log files", "",
+                                                "Log files (*.log *.txt *.out *.json *.xml *.gz);;All files (*)")
+        self._add_logs(paths)
+
+    def _add_logs(self, paths):
+        existing = set(self.uploaded_paths())
+        for p in paths:
+            if os.path.isfile(p) and p not in existing:
+                self.upload_list.addItem(p)
+                existing.add(p)
+        if self.upload_list.count():
+            self.log_mode.setCurrentIndex(self.log_mode.findData("uploaded"))
+        self.refresh_log_summary()
+
+    def remove_log_files(self):
+        for item in self.upload_list.selectedItems():
+            self.upload_list.takeItem(self.upload_list.row(item))
+        self.refresh_log_summary()
+
+    def clear_log_files(self):
+        self.upload_list.clear()
+        self.refresh_log_summary()
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        self._add_logs([u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()])
+
     def _gather_logs(self):
+        if self.log_mode.currentData() == "uploaded":
+            paths = self.uploaded_paths()
+            if not paths:
+                return "", "No files uploaded yet — use 'Upload log files…' or drop files here."
+            return read_uploaded_logs(paths, self.max_rows.value(), ANALYSIS_MAX_LOG_CHARS)
         return self.win.collect_log_text(self.log_mode.currentData() == "selection",
                                          self.max_rows.value(), ANALYSIS_MAX_LOG_CHARS)
 
@@ -2919,7 +3211,7 @@ class AnalyseDialog(QDialog):
     def _prepare(self):
         logs, log_note = self._gather_logs()
         if not logs.strip():
-            raise ValueError("There are no log lines to analyse — open a log, then filter or select lines.")
+            raise ValueError("There are no log lines to analyse — upload log files, or open a log and filter or select lines.")
         return {"jira": self.jira_text.toPlainText(), "logs": logs, "log_note": log_note,
                 "focus": self.focus_edit.text()}
 
