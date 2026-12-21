@@ -1,0 +1,32 @@
+name: Build Windows installer
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip PySide6 pyinstaller
+      - name: Build app (PyInstaller)
+        working-directory: installer
+        run: |
+          copy ..\log_lens.py .
+          python -m PyInstaller --noconfirm log_lens.spec
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+      - name: Build installer
+        working-directory: installer
+        run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss'
+      - name: Checksum
+        working-directory: installer
+        run: Get-FileHash Output\*.exe -Algorithm SHA256 | Format-List
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LogLensSetup
+          path: installer/Output/*.exe
