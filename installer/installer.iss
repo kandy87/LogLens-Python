@@ -3,6 +3,8 @@
 ; the Inno Setup IDE and click Compile, or from a command prompt:
 ;     "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
 ;
+; Prerequisite handled automatically: Visual C++ Redistributable x64 (downloaded if missing).
+; Requires Inno Setup 6.1 or newer.
 ; Produces: Output\LogLensSetup-<version>.exe
 ; Running that installer gives the user: a Start Menu entry, an optional
 ; desktop shortcut, a proper Windows uninstaller entry (Add/Remove Programs),
@@ -47,4 +49,55 @@ Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
+Filename: "{tmp}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; StatusMsg: "Installing Microsoft Visual C++ Runtime (required by Log Lens)..."; Check: VCRedistNeeded; Flags: waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+{ Prerequisite: Microsoft Visual C++ 2015-2022 Redistributable (x64), needed by Qt.
+  Python and PySide6 are already bundled inside the app, so nothing else is required. }
+var
+  DownloadPage: TDownloadWizardPage;
+
+function VCRedistInstalled: Boolean;
+var
+  Installed: Cardinal;
+begin
+  Result := RegQueryDWordValue(HKLM, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64', 'Installed', Installed)
+            and (Installed = 1);
+end;
+
+function VCRedistNeeded: Boolean;
+begin
+  Result := (not VCRedistInstalled) and FileExists(ExpandConstant('{tmp}\vc_redist.x64.exe'));
+end;
+
+procedure InitializeWizard;
+begin
+  DownloadPage := CreateDownloadPage(SetupMessage(msgWizardPreparing), SetupMessage(msgPreparingDesc), nil);
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if (CurPageID = wpReady) and (not VCRedistInstalled) then
+  begin
+    DownloadPage.Clear;
+    DownloadPage.Add('https://aka.ms/vs/17/release/vc_redist.x64.exe', 'vc_redist.x64.exe', '');
+    DownloadPage.Show;
+    try
+      try
+        DownloadPage.Download;
+      except
+        if DownloadPage.AbortedByUser then
+          Result := False
+        else
+          MsgBox('Could not download the Microsoft Visual C++ Runtime automatically:' + #13#10 +
+                 GetExceptionMessage + #13#10#13#10 +
+                 'Setup will continue. If Log Lens does not start, install it from' + #13#10 +
+                 'https://aka.ms/vs/17/release/vc_redist.x64.exe', mbInformation, MB_OK);
+      end;
+    finally
+      DownloadPage.Hide;
+    end;
+  end;
+end;
